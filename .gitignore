@@ -1,0 +1,36 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python bytecode, environments, and test output
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local workspace snapshots, execution state, and experiment output
+/workspace-repo/
+/workspace-runs/
+/traces/
+/candidates/
+
+# Local datasets and downloaded benchmark content
+/a/
+/r/
+/train/
+*.pdf
+*.zip
+*.tar.gz
+*.partial
+/benchmarks/*
+!/benchmarks/workbuddy-web-v1.0/
+/benchmarks/workbuddy-web-v1.0/*
+!/benchmarks/workbuddy-web-v1.0/verifiers/
