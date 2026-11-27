@@ -1,13 +1,13 @@
 """List candidate versions, run a selected Agent, or display a saved trace."""
 
 import argparse
-import importlib
 import json
 import re
 import sys
+from functools import partial
 from pathlib import Path
 
-from rsi_console import RunDisplay, view_trace
+from rsi_console import RunDisplay, docker_engine_text, docker_status_text, view_trace
 from rsi_workspaces import edit_workspace, list_workspaces, register_workspace, remove_workspace
 
 
@@ -58,42 +58,28 @@ def print_tree():
             visit(name, suffix=f" (unlinked parent: {parent or 'unknown'})")
 
 
-def observe_version(path, display):
-    sys.path.insert(0, str(path))
-    runtime = importlib.import_module("rsi_agents.runtime")
-    run_agent = runtime.run_agent
+def run_version(args, display, view=None):
+    from rsi_docker import DockerBackend
+    from rsi_sandbox_runs import execute, propose
 
-    def observed(system, task, entries, max_turns, *, model=None, on_event=None, **kwargs):
-        call_model = runtime.chat if model is None else model
-
-        def model_with_progress(messages, tools):
-            display.start_turn(max_turns)
-            return call_model(messages, tools)
-
-        def record(event):
-            if on_event is not None:
-                on_event(event)
-            display.record(event)
-
-        kwargs["show_progress"] = False
-        return run_agent(
-            system, task, entries, max_turns,
-            model=model_with_progress, on_event=record, **kwargs,
-        )
-
-    runtime.run_agent = observed
-
-
-def run_version(args, display):
     path = version_path(args.version)
     output = candidate_path(args.out) if args.command == "meta" else None
-    observe_version(path, display)
     state_dir = args.state_dir.resolve() if args.state_dir else None
+
+    def progress(turn, budget, message):
+        if message in {"请求模型", "压缩上下文"}:
+            display.start_turn(budget)
+
+    backend = DockerBackend(PROJECT)
+    print(f"[Docker] {docker_engine_text(backend.info)}", file=sys.stderr, flush=True)
+    shared = {"state_dir": state_dir, "record": display.record, "show_progress": progress}
+    if view is not None:
+        view.engine = backend.info
+        shared.update(record=view.record, show_progress=view.progress, on_start=view.trace_started,
+                      on_directories=view.set_directories)
     if args.command == "run":
-        executor = importlib.import_module("rsi_agents.executor")
-        return executor.execute(args.task, args.workspace, args.turns, state_dir=state_dir)
-    meta = importlib.import_module("rsi_agents.meta_agent")
-    return meta.propose(args.goal, output, args.turns, state_dir=state_dir, batch=args.batch)
+        return execute(backend, path, args.version, args.task, args.workspace, args.turns, **shared)
+    return propose(backend, path, args.version, args.goal, output, args.turns, batch=args.batch, **shared)
 
 
 def main():
@@ -117,16 +103,21 @@ def main():
     run = commands.add_parser("run", help="Run the Executor from a selected version")
     batch = commands.add_parser("run-batch", help="Run several Executor tasks in parallel")
     meta = commands.add_parser("meta", help="Generate a new version from a selected parent")
+    verify = commands.add_parser("verify", help="Score a completed batch in separate Docker containers")
+    verify.add_argument("--batch", type=Path, required=True)
+    verify.add_argument("--verifiers", type=Path, help="Directory containing <workspace-name>/tests/verifier.py")
     for command in (run, batch, meta):
         command.add_argument("--version", default=INITIAL)
         command.add_argument("--turns", type=int, default=16)
     for command in (run, meta):
         command.add_argument("--state-dir", type=Path)
         command.add_argument("--html", type=Path, help="Save the display as an HTML report")
+        command.add_argument("--no-live", action="store_true", help="Run without opening the live dashboard")
     run.add_argument("--workspace", required=True, help="Registered workspace name")
     run.add_argument("task")
     batch.add_argument("--tasks", type=Path, required=True, help="JSON array of registered workspace names and prompts")
     batch.add_argument("--jobs", type=int, default=2, help="Maximum parallel tasks (default: 2)")
+    batch.add_argument("--no-live", action="store_true", help="Run without the live batch dashboard")
     meta.add_argument("--out", required=True, help="New candidate version name")
     meta.add_argument("--batch", type=Path, help="Executor batch.json to inspect")
     meta.add_argument("goal")
@@ -160,30 +151,70 @@ def main():
                         print(item["name"] + (f"\t{description}" if description else ""))
             return
         if args.command == "run-batch":
-            sys.path.insert(0, str(version_path(args.version)))
-            runner = importlib.import_module("rsi_agents.batch")
-            index, completed = runner.run_batch(args.tasks, args.jobs, args.turns)
+            from rsi_agents.batch import run_batch
+            from rsi_docker import DockerBackend
+            from rsi_sandbox_runs import execute
+
+            path = version_path(args.version)
+            backend = DockerBackend(PROJECT)
+            print(f"[Docker] {docker_engine_text(backend.info)}", file=sys.stderr, flush=True)
+            options = {"execute": partial(execute, backend, path, args.version), "project": PROJECT,
+                       "version": args.version, "cancel": backend.cancelled.set, "docker_info": backend.info}
+            if args.no_live:
+                index, completed = run_batch(args.tasks, args.jobs, args.turns, **options)
+            else:
+                from rsi_batch_view import BatchView
+
+                with BatchView() as dashboard:
+                    index, completed = run_batch(args.tasks, args.jobs, args.turns,
+                                                 on_update=dashboard.update, **options)
             print(index)
             if not completed:
                 parser.exit(1, "RSI: some batch tasks failed. See batch.json.\n")
+            return
+        if args.command == "verify":
+            from rsi_docker import DockerBackend
+            from rsi_sandbox_runs import verify_batch
+
+            backend = DockerBackend(PROJECT)
+            print(f"[Docker] {docker_engine_text(backend.info)}", file=sys.stderr, flush=True)
+            def docker_progress(task, state):
+                print(f"[{task}] [Docker] {docker_status_text(state)}", file=sys.stderr, flush=True)
+
+            report, results = verify_batch(backend, args.batch, args.verifiers, on_docker=docker_progress)
+            for item in results:
+                details = f"{item['score']:.3f}" if item["status"] == "scored" else item.get("error", item["status"])
+                print(f"{item['id']}  {details}", file=sys.stderr)
+            print(report)
+            if any(item["status"] != "scored" for item in results):
+                parser.exit(1, "RSI: some tasks could not be scored. See scores.json.\n")
             return
         if args.html and args.html.exists():
             raise FileExistsError(f"HTML output already exists: {args.html}")
         if args.command == "view" and args.html and args.html.resolve() == args.trace.resolve():
             raise ValueError("Use separate paths for the trace and HTML output.")
-        display = RunDisplay(args.html, replay=args.command == "view", meta=args.command == "meta")
-        if args.command == "view":
+        replay = args.command == "view"
+        live = not replay and not args.no_live
+        display = RunDisplay(args.html, replay=replay, meta=args.command == "meta", collect_html=live)
+        if replay:
             title = f"轨迹回放 · {args.trace.name}"
         else:
             role = "Executor" if args.command == "run" else "Meta-Agent"
             title = f"{role} · {args.version}"
-        try:
-            if args.command == "view":
-                view_trace(args.trace, display)
-            else:
-                display.finish(run_version(args, display))
-        finally:
-            display.save_html(title)
+        if live:
+            from rsi_batch_view import RunView
+
+            heading = args.workspace if args.command == "run" else f"{args.version} → {args.out}"
+            with RunView(title, args.version, heading, display) as view:
+                display.finish(run_version(args, display, view))
+        else:
+            try:
+                if replay:
+                    view_trace(args.trace, display)
+                else:
+                    display.finish(run_version(args, display))
+            finally:
+                display.save_html(title)
     except (OSError, RuntimeError, SyntaxError, ValueError) as error:
         parser.exit(1, f"RSI: {error}\n")
     except KeyboardInterrupt:

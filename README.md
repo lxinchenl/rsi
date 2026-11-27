@@ -13,6 +13,8 @@ $env:RSI_API_KEY = '<provider-api-key>'
 
 `RSI_BASE_URL` 默认是 `https://api.openai.com/v1`。使用该地址时也可以用已有的 `OPENAI_API_KEY`。本地无鉴权端点可省略密钥。
 
+启动 Docker Desktop 并使用 Linux 容器。用 `docker info --format '{{.OSType}}'` 确认引擎返回 `linux`。`run`、`run-batch`、`meta` 和 `verify` 第一次运行会构建本地镜像。首次构建需要能下载 Python 基础镜像和 Git 软件包。构建完成后容器以断网模式运行，Agent 使用容器内本地 HTTP 代理，模型请求通过宿主进程转发。真实 API 密钥留在宿主。
+
 ## 工作区仓库与运行
 
 在项目根目录运行下面的命令。也可以在任意目录用 `rsi.py` 的绝对路径启动。
@@ -27,7 +29,7 @@ python rsi.py run --version initial --workspace target-repo "修复这个仓库�
 
 `--version` 默认使用 `initial`。
 
-注册名由字母、数字、点、下划线或连字符组成，大小写视为同名。注册时把文件快照及可选描述保存在 `workspace-repo/`。`workspace list --json` 可输出注册记录。Executor 必须按注册名启动，每次都从快照复制到 `workspace-runs/名称_round_轮次_executor_时间戳`，在这个副本里读写。执行产物留在副本中，路径会打印到终端并写进 trace。命令进程仍使用本机权限。
+注册名由字母、数字、点、下划线或连字符组成，大小写视为同名。注册时把文件快照及可选描述保存在 `workspace-repo/`。`workspace list --json` 可输出注册记录。Executor 必须按注册名启动，每次都从快照复制到 `workspace-runs/名称_round_轮次_executor_时间戳`。该副本可写挂载到每题独立的 Linux 容器，Agent 代码以只读方式交给容器。`run_command` 在容器里运行，宿主保留产物和 trace。Docker 启动或运行失败时该任务会报错。
 
 工具输出过长时会保留首尾，并标出中间省略的字符数。读文件每次最多返回 200 行，结果会提示后续行数和接着读的位置。
 
@@ -53,10 +55,15 @@ python rsi.py workspace remove target-v2
 
 ```powershell
 $batch = python .\rsi.py run-batch --version initial --tasks .\tasks.json --jobs 2
+python .\rsi.py verify --batch $batch
 python .\rsi.py meta --version initial --batch $batch --out round-1 "根据整批轨迹改进 Executor"
 ```
 
 `--jobs` 是并行上限，默认 2，`--turns` 是每项的模型调用上限。每项保留独立 trace。终端实时显示任务 ID、轮次、模型输出摘要和工具调用与返回预览，进度写到 stderr，stdout 返回一个 `batch.json` 路径。索引按清单顺序记录任务、注册名（`workspace_name`）、运行副本路径（`workspace`）、状态、用量和 trace 路径。给产物评分时使用运行副本路径。某项失败会记录详情并返回非零退出码，同批其他任务继续运行。任务正常结束仅表示 Executor 返回了结果，修复是否通过需由评测判断。
+
+批次启动后会在默认浏览器打开本机实时页面。导航栏为每项任务提供一个页面，页头显示 Docker 引擎、运行中的容器数和单容器资源上限，每题显示容器启动、运行、回收或失败状态。终端同时输出这些生命周期事件。批次结束后可打开 `batch.json` 同目录下的 `batch.html` 离线回看。只用命令行时传入 `--no-live`。
+
+`verify --batch` 默认使用本地 WorkBuddy Code shortlist 的原版脚本。也可以用 `--verifiers` 指定包含 `<注册名>/tests/verifier.py` 的目录。每题在独立评分容器的临时副本中执行，评分器只读挂载。报告保存在批次旁的 `scores.json`，逐题输出保留在 `verify_时间戳/`。当前接入的是 Python 脚本评分器。
 
 ## Meta-Agent
 
@@ -69,7 +76,7 @@ Meta-Agent 会把 Executor、自己的实现和共享工具复制到候选目录
 
 Meta 可在候选工作区用 `run_command` 做语法、导入和单元检查。系统提示词严禁它直接或间接启动 Executor 跑数据集或基准，包括通过脚本或评测工具启动。数据集运行由外部发起。
 
-提供 `--batch` 时，Meta 会把对应版本的批次索引和其中的 Executor 轨迹复制到候选的 `inputs/executor-batch/`，包括批次中失败的运行。模型先收到索引路径，再按需读取索引和逐题日志。省略 `--batch` 时，Meta 沿用所选版本最近一次正常结束的 Executor 轨迹。存在父代的提案 diff 和生成父代的 Meta 轨迹时，也会一起复制到 `inputs/`。即使没有历史证据，Meta 仍可从目标和源码开始提案。
+提供 `--batch` 时，Meta 会把对应版本的批次索引和其中的 Executor 轨迹复制到候选的 `inputs/executor-batch/`，包括批次中失败的运行。如果该批次已经通过 `verify` 评分，Meta 还会收到 `inputs/scores.json`。模型按需读取这些文件。省略 `--batch` 时，Meta 沿用所选版本最近一次正常结束的 Executor 轨迹。存在父代的提案 diff 和生成父代的 Meta 轨迹时，也会一起复制到 `inputs/`。即使没有历史证据，Meta 仍可从目标和源码开始提案。Meta 用独立容器编辑候选，宿主校验并保存下一代。
 
 `meta --out` 接收新的版本名，生成后会在 `candidates/` 下记录父版本。切换执行器或继续演化时，传对应的 `--version` 即可。
 
@@ -92,7 +99,7 @@ Executor 和 Meta 默认保留系统提示词、原始任务、滚动摘要和�
 
 Executor 和 Meta 的每次运行都会在项目的 `traces/` 自动创建 JSONL，并在启动时打印文件路径。文件名格式为 `round_n_executor_时间戳.jsonl` 或 `round_n_meta_时间戳.jsonl`。`initial` 对应 `round_0`，Meta 轨迹按目标候选的轮次命名。日志逐条保存运行状态、用户输入、模型回复、工具调用与结果及用量。失败、中断或没有产出候选的运行也会留下已写入的记录。
 
-终端按轮次显示模型和工具事件。工具返回预览显示前 100 字，JSONL 保存模型实际收到的结果。运行时可加 `--html output.html`，也可以回放已有轨迹。
+终端按轮次显示模型和工具事件。工具返回预览显示前 100 字，JSONL 保存模型实际收到的结果。单次 `run` 和 `meta` 默认打开本机实时页面，侧栏随容器刷新目录树，可展开工作区、输入证据和输出目录。运行结束后，HTML 报告保存在同名 trace 旁。`--html output.html` 可以指定报告路径，`--no-live` 可以关闭实时页面，也可以回放已有轨迹。
 
 ```powershell
 $trace = Get-ChildItem .\traces -Filter 'round_0_executor_*.jsonl' |
@@ -132,7 +139,9 @@ def configure(context: RunContext) -> Extensions:
     return Extensions()
 ```
 
-需要跨轮存取状态时，给两条命令传同一个 `--state-dir` 绝对路径。这个路径会进入 `RunContext`，存储格式由扩展决定。候选评估读取的是本轮运行的扩展，候选中的新配置会在候选启动下一轮时加载。评估和记忆的持久数据应写到状态目录，候选源码由 Meta-Agent 的编辑阶段产生。
+Meta 会在正常结束时保存一份随候选版本演进的记忆。候选发布后可在该版本的 `meta-memory.json` 查阅。下一次选择该版本作为父代时，Meta 会自动加载这份记忆。每轮记忆也保存在对应 Meta trace 旁的 `.memory.json`，包括完成但没有源码改动的运行。
+
+扩展可以通过 `--state-dir` 使用自定义持久状态。这个路径会进入 `RunContext`，存储格式由扩展决定。候选评估读取的是本轮运行的扩展，候选中的新配置会在候选启动下一轮时加载。
 
 也可以在外部 Python 脚本中调用 `executor.execute(task, workspace)` 或 `meta_agent.propose(goal, output)`，通过 `extensions=Extensions(...)` 传入本轮配置。两种调用同样自动留存轨迹。候选生成、评估和选择可由外部脚本编排。
 

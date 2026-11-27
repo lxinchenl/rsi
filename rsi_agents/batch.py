@@ -78,16 +78,21 @@ def _usage(path):
             "reported_tokens": tokens}
 
 
-def _run_task(execute, workspace, prompt, turns, index_dir, progress):
+def _run_task(execute, workspace, prompt, turns, index_dir, progress, on_status, on_docker=None):
     trace = None
 
     def remember_trace(path):
         nonlocal trace
         trace = path
+        on_status(trace=Path(os.path.relpath(path, index_dir)).as_posix())
 
     result = {"status": "completed"}
     try:
-        execute(prompt, workspace, turns, on_start=remember_trace, show_progress=progress)
+        on_status(status="running")
+        callbacks = {"on_start": remember_trace, "show_progress": progress}
+        if on_docker is not None:
+            callbacks["on_docker"] = on_docker
+        execute(prompt, workspace, turns, **callbacks)
     except Exception as error:
         result.update(status="failed", error=f"{type(error).__name__}: {error}")
     if trace is not None:
@@ -99,19 +104,37 @@ def _run_task(execute, workspace, prompt, turns, index_dir, progress):
     return result
 
 
-def run_batch(manifest, jobs=2, turns=16):
-    from .executor import execute
-
+def run_batch(manifest, jobs=2, turns=16, *, on_update=None, execute=None, project=None,
+              version=None, cancel=None, docker_info=None):
+    if execute is None:
+        from .executor import execute
+    if project is None or version is None:
+        project, version, _ = version_info(Path(__file__).resolve().parent)
     if jobs < 1 or turns < 1:
         raise ValueError("The job count and turn budget must be positive.")
     manifest = manifest.resolve(strict=True)
-    project, version, _ = version_info(Path(__file__).resolve().parent)
     tasks = _read_tasks(manifest, project)
     index_path = _new_index(project)
     entries = [{"id": task_id, "workspace_name": workspace, "workspace": None, "status": "pending", "trace": None}
                for task_id, workspace, _ in tasks]
     index = {"version": version, "status": "running", "tasks": entries}
-    _save_index(index_path, index)
+    if docker_info is not None:
+        index["docker"] = docker_info
+        for entry in entries:
+            entry["docker"] = {"status": "queued"}
+    index_lock = Lock()
+
+    def publish():
+        _save_index(index_path, index)
+        if on_update is not None:
+            on_update(index_path, index)
+
+    def update_task(entry, **fields):
+        with index_lock:
+            entry.update(fields)
+            publish()
+
+    publish()
     workers = min(jobs, len(tasks))
     print(f"Batch {index_path} · {len(tasks)} tasks · {workers} workers", file=sys.stderr, flush=True)
     progress_lock = Lock()
@@ -121,16 +144,26 @@ def run_batch(manifest, jobs=2, turns=16):
             sys.stderr.write(message + "\n")
             sys.stderr.flush()
 
-    def task_logger(task_id):
+    def task_logger(entry):
         def progress(turn, budget, message):
-            log(f"[{task_id}] [{turn}/{budget}] {message}")
+            log(f"[{entry['id']}] [{turn}/{budget}] {message}")
+            if on_update is not None and message in {"请求模型", "压缩上下文"}:
+                update_task(entry, turn=turn, turn_budget=budget, phase=message)
 
         return progress
 
     def finish(future, entry):
-        entry.update(future.result())
+        update_task(entry, **future.result())
         log(f"[{entry['id']}] {entry['status']}")
-        _save_index(index_path, index)
+
+    def docker_logger(entry):
+        from rsi_console import docker_status_text
+
+        def report(state):
+            log(f"[{entry['id']}] [Docker] {docker_status_text(state)}")
+            update_task(entry, docker=state)
+
+        return report
 
     futures = {}
     try:
@@ -138,29 +171,36 @@ def run_batch(manifest, jobs=2, turns=16):
             try:
                 for (task_id, workspace, prompt), entry in zip(tasks, entries):
                     future = pool.submit(
-                        _run_task, execute, workspace, prompt, turns, index_path.parent, task_logger(task_id),
+                        _run_task, execute, workspace, prompt, turns, index_path.parent, task_logger(entry),
+                        lambda entry=entry, **fields: update_task(entry, **fields),
+                        docker_logger(entry) if docker_info is not None else None,
                     )
                     futures[future] = entry
                 for future in as_completed(futures):
                     finish(future, futures[future])
             except KeyboardInterrupt:
+                if cancel is not None:
+                    cancel()
                 for future in futures:
                     future.cancel()
                 raise
     except KeyboardInterrupt:
         for future, entry in futures.items():
-            if entry["status"] != "pending":
+            if entry["status"] not in {"pending", "running"}:
                 continue
             if future.cancelled():
                 entry["status"] = "cancelled"
             else:
                 entry.update(future.result())
+        for entry in entries:
+            if entry["status"] == "pending":
+                entry["status"] = "cancelled"
         index["status"] = "interrupted"
-        _save_index(index_path, index)
+        publish()
         raise
 
     index["status"] = "finished"
-    _save_index(index_path, index)
+    publish()
     return index_path, all(entry["status"] == "completed" for entry in entries)
 
 

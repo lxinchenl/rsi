@@ -4,11 +4,11 @@ import json
 import os
 import re
 import shutil
+import stat
 from contextlib import contextmanager
 from datetime import datetime
 from errno import EACCES, EAGAIN
 from pathlib import Path
-from stat import IO_REPARSE_TAG_MOUNT_POINT, S_ISLNK
 from tempfile import TemporaryDirectory
 from time import sleep
 
@@ -67,7 +67,8 @@ def _copy_workspace(source, target, *, skip=(), checkout=False, dirs_exist_ok=Fa
                 skipped.append(name)
                 continue
             info = path.lstat()
-            if S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", None) == IO_REPARSE_TAG_MOUNT_POINT:
+            if (stat.S_ISLNK(info.st_mode) or
+                    getattr(info, "st_reparse_tag", None) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)):
                 resolved = path.resolve(strict=True)
                 if (not resolved.is_relative_to(source) or Path(directory).resolve().is_relative_to(resolved)
                         or any(resolved.is_relative_to(excluded) or excluded.is_relative_to(resolved)

@@ -17,40 +17,64 @@ else:
         "model": Fore.LIGHTWHITE_EX + Back.BLACK + Style.BRIGHT,
         "call": Fore.BLACK + Back.LIGHTYELLOW_EX,
         "result": Fore.BLACK + Back.LIGHTGREEN_EX,
+        "docker": Fore.LIGHTCYAN_EX + Style.BRIGHT,
     }
     RESET = Style.RESET_ALL
 
 LABELS = {"user": "用户输入", "model": "模型输出", "call": "工具调用", "result": "工具返回"}
+DOCKER_STATES = {
+    "queued": "等待分配容器",
+    "starting": "正在启动容器",
+    "running": "容器运行中",
+    "stopping": "正在回收容器",
+    "removed": "容器已回收",
+    "startup_failed": "容器启动失败",
+    "cleanup_failed": "容器回收失败",
+}
+
+
+def docker_status_text(state):
+    label = DOCKER_STATES.get(state["status"], state["status"])
+    container = state.get("container")
+    return f"{label} · {container}" if container else label
+
+
+def docker_engine_text(info):
+    image_bytes = info.get("image_bytes")
+    image_size = f" · 镜像内容 {image_bytes / 1024**2:.0f} MiB" if image_bytes is not None else ""
+    return (f"Linux {info['version']} 就绪 · {info['image']}{image_size} · "
+            f"单容器 {info['container_cpus']} vCPU / {info['container_memory_bytes'] / 1024**3:g} GiB")
 
 HTML_STYLE = """
-:root { color-scheme: dark; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
-body { margin: 0; background: #0b1220; color: #edf3fc; }
+:root { color-scheme: light; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+body { margin: 0; background: #fff; color: #202522; }
 main { max-width: 840px; margin: 0 auto; padding: 36px 24px 56px; }
-h1 { margin: 0 0 24px; font-size: 25px; font-weight: 650; overflow-wrap: anywhere; }
+h1 { margin: 0 0 24px; font-size: 25px; font-weight: 650; letter-spacing: -.02em; overflow-wrap: anywhere; }
 .turn, .summary {
     display: flex; align-items: center; gap: 14px;
-    margin: 24px 0 10px; color: #8fe2ff; font-size: 15px; font-weight: 700;
+    margin: 24px 0 10px; color: #515c55; font-size: 13px; font-weight: 650;
 }
-.turn::after, .summary::after { content: ""; flex: 1; height: 1px; background: #36485f; }
-.event { padding: 12px 16px; margin: 6px 0; border-radius: 8px; }
+.turn::after, .summary::after { content: ""; flex: 1; height: 1px; background: #e5e9e6; }
+.event { padding: 12px 14px; margin: 8px 0; border-radius: 4px; }
 .event-label { margin: 0 0 5px; font-size: 13px; font-weight: 700; line-height: 1.45; }
 .detail { margin: 0 0 2px; font-family: Consolas, "Microsoft YaHei UI", monospace; }
 pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
-.user { background: #f4f8ff; color: #111d2f; font-size: 18px; }
-.user .event-label { color: #304969; }
-.model { background: #142236; color: #f0f5ff; font-size: 16px; }
-.model .event-label, .meta { color: #c2d2e9; }
+.user { background: #f3f6f4; color: #202522; font-size: 16px; }
+.user .event-label { color: #315943; }
+.model { background: #fff; color: #202522; font-size: 15px; }
+.model .event-label, .meta { color: #505a53; }
 .call, .result {
     display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px;
     margin-left: 14px; padding: 9px 12px; border-left: 2px solid;
-    background: #101b2c; color: #e2ebf9;
-    font: 14px/1.5 Consolas, "Microsoft YaHei UI", monospace;
+    background: #f7f8f7; color: #39443c;
+    font: 13px/1.5 Consolas, "Microsoft YaHei UI", monospace;
 }
-.call { border-color: #ac8042; }
-.result { border-color: #439681; }
+.call { border-color: #bc9d74; }
+.result { border-color: #acc3b5; }
 .call .event-label, .result .event-label { margin: 0; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
-.call .event-label { color: #ffdb9d; }
-.result .event-label { color: #a0e9d3; }
+.call .event-label { color: #765521; }
+.result .event-label { color: #335d46; }
+.docker { border-left: 2px solid #a6bdb0; background: #f7f8f7; color: #43554a; font-size: 13px; }
 .meta { padding: 4px 0 8px; font-size: 14px; }
 @media (max-width: 520px) {
     main { padding: 24px 14px 36px; }
@@ -60,13 +84,15 @@ pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; 
 
 
 def format_meta_input(text):
+    payload_text, separator, prior = text.partition("\n\nPrior experience (evidence):\n")
     try:
-        payload = json.loads(text)
+        payload = json.loads(payload_text)
     except json.JSONDecodeError:
         return text
     labels = {
         "trace": "Executor 轨迹", "executor_batch": "Executor 批次索引",
         "parent_diff": "父代 diff", "parent_meta_trace": "父代 Meta 轨迹",
+        "scores": "外部评分结果", "parent_memory": "父代记忆",
     }
     if not isinstance(payload, dict) or payload.keys() - (labels.keys() | {"goal"}):
         return text
@@ -81,12 +107,15 @@ def format_meta_input(text):
         if not isinstance(evidence, dict) or not isinstance(evidence.get("path"), str):
             return text
         files.append(f"{label}  {evidence['path']}")
-    return goal + ("\n\n" + "\n".join(files) if files else "")
+    return goal + ("\n\n" + "\n".join(files) if files else "") + (
+        f"\n\n已加载记忆 · {len(prior)} 字" if separator else "")
 
 
 class RunDisplay:
-    def __init__(self, html_path=None, *, replay=False, meta=False):
+    def __init__(self, html_path=None, *, replay=False, meta=False, collect_html=False, terminal=True):
         self.html_path = html_path
+        self.collect_html = collect_html or html_path is not None
+        self.terminal = terminal
         self.replay = replay
         self.meta = meta
         self.blocks = []
@@ -124,12 +153,18 @@ class RunDisplay:
         label = LABELS[kind] if label is None else label
         text = str(text).replace("\x1b", "")
         detail = detail.replace("\x1b", "")
-        if self.html_path is not None:
+        if self.collect_html:
             self.blocks.append((kind, label, text, detail))
-        if terminal:
+        if terminal and self.terminal:
             self._print(kind, label, text, detail)
 
     def record(self, event):
+        if event.get("event") == "docker_status":
+            self._show("docker", docker_status_text(event), label="Docker")
+            return
+        if event.get("event") == "meta_memory_saved":
+            self._show("summary", event["path"], label="已保存 Meta 记忆")
+            return
         if event.get("event") == "run_started":
             self.replay_budget = event.get("turns")
             self.meta = event.get("agent") == "meta"
