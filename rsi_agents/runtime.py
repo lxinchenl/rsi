@@ -15,12 +15,13 @@ from .context import ContextMemory
 
 
 OPENAI_URL = "https://api.openai.com/v1"
+MODEL_REQUEST_TIMEOUT = 120
 KEY_NAMES = {"RSI_API_KEY", "OPENAI_API_KEY"}
 COMMAND_STREAM_LIMIT = 5_000
 TOOL_OUTPUT_LIMIT = 14_000
 
 
-def chat(messages, tools):
+def chat(messages, tools, *, timeout=MODEL_REQUEST_TIMEOUT):
 
 
     #模型配置
@@ -45,7 +46,7 @@ def chat(messages, tools):
         f"{base_url}/chat/completions", data=body.encode("utf-8"), headers=headers
     )
     try:
-        with urlopen(request, timeout=120) as response:
+        with urlopen(request, timeout=timeout) as response:
             result = json.load(response)
             
             

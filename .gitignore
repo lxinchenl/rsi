@@ -18,9 +18,13 @@ htmlcov/
 
 # Local workspace snapshots, execution state, and experiment output
 /workspace-repo/
+/verifier-repo/
+/task-repo/
 /workspace-runs/
 /traces/
 /candidates/
+/meta-notes.md
+/.meta-notes-*
 
 # Local datasets and downloaded benchmark content
 /a/

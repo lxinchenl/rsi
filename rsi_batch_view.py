@@ -13,47 +13,81 @@ from rsi_console import HTML_STYLE, RunDisplay
 
 
 BATCH_STYLE = """
-.batch-nav { background: #fff; border-bottom: 1px solid #e3e8e4; }
+.batch-nav { background: var(--chalk); border-bottom: 1px solid var(--line); }
 .batch-nav:has(.tabs) { position: sticky; top: 0; z-index: 1; }
-.nav-inner { max-width: 1160px; padding: 14px 24px; margin: auto; }
-.batch-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; margin-bottom: 8px; }
-.batch-status, .task-status { color: #58645c; font-size: 13px; }
-.batch-runtime, .docker-state { margin: 0 0 8px; line-height: 1.5; color: #4a5b51; font-size: 13px; }
+.nav-inner, .run-layout { max-width: 1200px; margin: auto; padding-inline: var(--gutter); }
+.nav-inner { padding-block: 18px 12px; }
+.batch-nav:has(.tabs) .nav-inner { padding-bottom: 0; }
+.batch-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; overflow-wrap: anywhere; }
+.batch-heading strong { font-size: clamp(1.15rem, 1.05rem + .45vw, 1.5rem); font-weight: 750; }
+.batch-status, .task-status { font-size: 12px; font-variant-numeric: tabular-nums; }
+.batch-status { color: var(--olive); font-weight: 600; }
+.batch-status:empty { display: none; }
+.batch-runtime, .docker-state, .task-meta { color: var(--muted); line-height: 1.5; font-size: 13px; overflow-wrap: anywhere; }
+.batch-runtime { margin: 4px 0 0; }
 .batch-runtime:empty, .docker-state:empty { display: none; }
-.docker-state { border-left: 2px solid #a6bdb0; padding: 6px 9px; margin-bottom: 12px;
-    background: #f3f6f4; overflow-wrap: anywhere; }
-.docker-state[data-status="running"], [data-status="completed"] { color: #236748; }
-.docker-state[data-status$="_failed"] { color: #932f2f; border-color: #cd8787; }
-.tabs { display: flex; align-items: stretch; gap: 6px; overflow-x: auto; padding: 3px 2px 5px; }
-.tabs a { display: grid; gap: 3px; flex: 0 0 auto; max-width: 248px; padding: 7px 10px; border: 1px solid #dde5df;
-    border-radius: 4px; color: #29342d; text-decoration: none; font-size: 13px; overflow-wrap: anywhere; }
-.tabs a:hover, .tabs a[aria-current="page"] { border-color: #85a592; background: #eef4f0; }
-:focus-visible { outline: 2px solid #45755a; outline-offset: 2px; }
-[data-status="failed"] { color: #932f2f; }
-h1.task-title { margin-bottom: 6px; }
-.task-meta { margin: 0 0 18px; color: #58645c; overflow-wrap: anywhere; font-size: 14px; }
-.task-meta:empty { display: none; }
-.task-error, .notice { color: #932f2f; overflow-wrap: anywhere; }
-.task-error:empty, .notice:empty { display: none; }
-.notice { margin: 0; padding: 8px 0 2px; font-size: 13px; }
-.run-layout { display: grid; grid-template-columns: 290px minmax(0, 1fr); max-width: 1208px; margin: auto; }
-.run-layout main { width: 100%; box-sizing: border-box; }
-.directory-pane { position: sticky; top: 0; align-self: start; box-sizing: border-box; height: 100vh;
-    overflow: auto; padding: 24px 14px 24px 20px; border-right: 1px solid #e3e8e4; background: #fafbf9; }
-.directory-pane h2 { font-size: 14px; margin: 0 0 14px; font-weight: 650; }
-.directory-note { font-size: 12px; color: #59665d; margin: 10px 0 0; }
-.directory-note:empty { display: none; }
-.tree { color: #3f4b42; font: 13px/1.65 Consolas, "Microsoft YaHei UI", monospace; }
-.tree details > div { margin-left: 7px; padding-left: 8px; border-left: 1px solid #dae3db; }
-.tree summary { cursor: pointer; padding: 2px 4px; overflow-wrap: anywhere; }
-.tree summary:hover { background: #edf2ee; }
-.tree .file { padding: 2px 4px 2px 16px; overflow-wrap: anywhere; }
-.tree .file::before { content: '·'; margin-right: 7px; color: #6b7e71; }
-@media (max-width: 740px) {
-    .run-layout { grid-template-columns: minmax(0, 1fr); }
-    .directory-pane { position: static; height: auto; max-height: 36vh; border-right: 0; border-bottom: 1px solid #e3e8e4; }
+.docker-state { margin: 0 0 4px; }
+.docker-state[data-status$="_failed"] { color: var(--coral-ink); }
+.tabs {
+    display: flex; align-items: stretch; gap: clamp(12px, 2.5vw, 30px); overflow-x: auto;
+    margin: 8px -3px 0; padding: 0 3px;
+    scrollbar-color: var(--line) var(--chalk); scrollbar-width: thin;
 }
-@media (max-width: 520px) { .nav-inner { padding: 10px 14px; } }
+.tabs a {
+    display: grid; align-content: center; gap: 2px; flex: 0 0 auto;
+    min-height: 44px; max-width: min(248px, 75vw); padding: 4px 0 6px;
+    border-bottom: 2px solid transparent; color: var(--muted);
+    text-decoration: none; font-size: 13px; font-weight: 650; overflow-wrap: anywhere;
+}
+.tabs a:hover { color: var(--olive); }
+.tabs a[aria-current="page"] { border-color: var(--coral); color: var(--ink); }
+.tabs a:focus-visible { outline-offset: -2px; }
+.task-status { color: var(--muted); font-weight: 400; }
+.task-status:is([data-status="running"], [data-status="completed"]) { color: var(--olive); }
+.task-status:is([data-status="failed"], [data-status="interrupted"]) { color: var(--coral-ink); }
+h1.task-title { margin-bottom: 10px; }
+.task-meta { margin: 0 0 22px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.task-meta:empty { display: none; }
+.task-error, .notice { color: var(--coral-ink); overflow-wrap: anywhere; }
+.task-error:empty, .notice:empty { display: none; }
+.task-error { margin: 0 0 18px; padding-inline-start: 10px; border-inline-start: 2px solid var(--coral); }
+.notice { margin: 10px 0; font-size: 13px; }
+.run-layout { display: grid; grid-template-columns: minmax(172px, 20%) minmax(0, 1fr); gap: clamp(24px, 4vw, 52px); }
+.run-layout main { width: 100%; max-width: none; padding-inline: 0; }
+.directory-pane {
+    position: sticky; top: 20px; align-self: start; max-height: calc(100vh - 40px);
+    margin-top: 40px; overflow: auto; padding: 4px 18px 4px 0; border-inline-end: 1px solid var(--line);
+}
+.directory-pane h2 { margin: 0 0 8px; font-size: 13px; font-weight: 700; }
+.directory-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+.directory-note:empty { display: none; }
+.tree { color: var(--muted); font: 13px/1.65 var(--mono); }
+.tree details > div { margin-inline-start: 7px; padding-inline-start: 8px; border-inline-start: 1px solid var(--line); }
+.tree summary { cursor: pointer; padding: 2px 3px; color: var(--ink); overflow-wrap: anywhere; }
+.tree summary::marker { color: var(--olive); }
+.tree summary:hover, .tree summary:focus-visible { color: var(--olive); }
+.tree summary:focus-visible { outline-offset: -2px; }
+.tree .file { padding: 2px 4px 2px 14px; overflow-wrap: anywhere; }
+.tree .file::before { content: '·'; margin-inline-end: 7px; }
+@media (min-width: 741px) {
+    .batch-nav:has(.tabs) + .run-layout .directory-pane {
+        top: calc(var(--nav-height, 0px) + 20px);
+        max-height: calc(100vh - var(--nav-height, 0px) - 40px);
+    }
+}
+@media (max-width: 740px) {
+    .nav-inner { padding-top: 12px; }
+    .run-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .directory-pane {
+        position: static; margin-top: 12px; max-height: 36vh; padding: 4px 0 12px;
+        border-inline-end: 0; border-bottom: 1px solid var(--line);
+    }
+    .run-layout main { padding-top: 24px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+    .batch-heading { animation: heading-in .2s ease-out both; }
+    .tabs a, .tree summary { transition: color .15s ease-out; }
+}
 """
 
 BATCH_SCRIPT = """
@@ -68,22 +102,31 @@ BATCH_SCRIPT = """
     const main = document.querySelector('main');
     const panels = new Map();
     let currentIds = [];
-    let loaded = false;
     let retries = 0;
     const batchStatus = document.querySelector('.batch-status');
     const runtime = document.querySelector('.batch-runtime');
     const notice = document.querySelector('.notice');
     const tree = document.querySelector('.tree');
     const directoryNote = document.querySelector('.directory-note');
+    let treeTask;
     let treeKey;
-    let treeLoaded = false;
+    const expandedFolders = new Map();
 
-    function renderTree(snapshot) {
-        if (!tree || !snapshot) return;
-        const key = JSON.stringify(snapshot);
-        if (key === treeKey) return;
+    function renderTree(taskId, snapshot, status) {
+        const key = snapshot ? JSON.stringify(snapshot) : status;
+        if (treeTask === taskId && key === treeKey) return;
+        if (treeTask !== undefined && tree.querySelector('details')) {
+            expandedFolders.set(treeTask, new Set(Array.from(
+                tree.querySelectorAll('details[open]'), item => item.dataset.path)));
+        }
+        treeTask = taskId;
         treeKey = key;
-        const expanded = new Set(Array.from(tree.querySelectorAll('details[open]'), item => item.dataset.path));
+        if (!snapshot) {
+            tree.textContent = ['pending', 'running'].includes(status) ? '等待容器启动' : '没有可用的目录快照';
+            directoryNote.textContent = '';
+            return;
+        }
+        const expanded = expandedFolders.get(taskId);
 
         function node([name, children], prefix, root = false) {
             if (!Array.isArray(children)) {
@@ -95,7 +138,7 @@ BATCH_SCRIPT = """
             const folder = document.createElement('details');
             const path = root ? name : prefix + '/' + name;
             folder.dataset.path = path;
-            folder.open = expanded.has(path) || (!treeLoaded && root && ['/workspace', '/output'].includes(name));
+            folder.open = expanded ? expanded.has(path) : root && ['/workspace', '/output'].includes(name);
             const label = document.createElement('summary');
             label.textContent = name;
             const list = document.createElement('div');
@@ -106,7 +149,6 @@ BATCH_SCRIPT = """
 
         tree.replaceChildren(...snapshot.roots.map(root => node(root, '', true)));
         directoryNote.textContent = snapshot.truncated ? '目录较大，显示部分条目。' : '';
-        treeLoaded = true;
     }
 
     function choose() {
@@ -117,6 +159,8 @@ BATCH_SCRIPT = """
             if (key === selected) panel.link.setAttribute('aria-current', 'page');
             else panel.link.removeAttribute('aria-current');
         }
+        const panel = panels.get(selected);
+        if (panel) renderTree(selected, panel.directories, panel.status);
     }
 
     function makePanel(task) {
@@ -153,7 +197,6 @@ BATCH_SCRIPT = """
         const done = batch.tasks.filter(task => task.status !== 'pending' && task.status !== 'running').length;
         batchStatus.textContent = batch.version + ' · ' + labels[batch.status]
             + (config.single ? '' : ' · ' + done + ' / ' + batch.tasks.length);
-        renderTree(batch.directories);
         if (batch.docker) {
             const engine = batch.docker;
             const running = batch.tasks.filter(task => task.docker?.status === 'running').length;
@@ -164,6 +207,8 @@ BATCH_SCRIPT = """
             const panel = panels.get(task.id) || makePanel(task);
             panel.badge.textContent = labels[task.status];
             panel.badge.dataset.status = task.status;
+            panel.directories = task.directories;
+            panel.status = task.status;
             if (task.docker) {
                 const state = task.docker;
                 panel.docker.textContent = 'Docker · ' + (dockerLabels[state.status] || state.status)
@@ -181,10 +226,7 @@ BATCH_SCRIPT = """
             if (task.html) panel.events.insertAdjacentHTML('beforeend', task.html);
             panel.cursor = task.cursor;
         }
-        if (!loaded) {
-            loaded = true;
-            choose();
-        }
+        choose();
     }
 
     async function poll() {
@@ -212,6 +254,12 @@ BATCH_SCRIPT = """
         choose();
         window.scrollTo(0, 0);
     });
+    if (tabs) {
+        const nav = tabs.closest('.batch-nav');
+        new ResizeObserver(() => {
+            document.documentElement.style.setProperty('--nav-height', nav.offsetHeight + 'px');
+        }).observe(nav);
+    }
     render(config.batch);
     if (config.live) poll();
 })();
@@ -261,6 +309,7 @@ class BatchView:
         self.server = None
         self.index_path = None
         self.tasks = {}
+        self.task_directories = {}
 
     def __enter__(self):
         return self
@@ -272,6 +321,10 @@ class BatchView:
             self.index = {**index, "tasks": [entry.copy() for entry in index["tasks"]]}
         if first:
             self.start()
+
+    def set_task_directories(self, task_id, snapshot):
+        with self.lock:
+            self.task_directories[task_id] = snapshot
 
     @property
     def report_path(self):
@@ -295,6 +348,7 @@ class BatchView:
                 reset = not 0 <= cursor <= len(task.html)
                 start = 0 if full or reset else cursor
                 rows.append({**entry, "workspace": entry.get("workspace") or task.workspace,
+                             "directories": self.task_directories.get(key),
                              "cursor": len(task.html), "reset": reset,
                              "html": "\n".join(task.html[start:])})
             return {**self.index, "tasks": rows}
@@ -308,7 +362,7 @@ class BatchView:
         layout = (
             '<div class="run-layout"><aside class="directory-pane" aria-label="容器目录">'
             '<h2>容器目录</h2><div class="tree">等待容器启动</div><p class="directory-note"></p>'
-            '</aside><main></main></div>' if self.single else '<main></main>'
+            '</aside><main></main></div>'
         )
         title = escape(self.title)
         return (
@@ -439,13 +493,12 @@ class RunView(BatchView):
             cursor = cursors[0] if cursors else 0
             reset = not 0 <= cursor <= count
             blocks = self.display.blocks[0 if full or reset else cursor:count]
-            task = {**self.task, "cursor": count, "reset": reset}
+            task = {**self.task, "cursor": count, "reset": reset, "directories": self.directories}
             status = self.task["status"]
-            directories = self.directories
             engine = self.engine
             report = self.report_path
         task["html"] = "\n".join(self.display._html_block(*block) for block in blocks)
-        return {"version": self.version, "status": status, "tasks": [task], "directories": directories,
+        return {"version": self.version, "status": status, "tasks": [task],
                 "docker": engine, "report": str(report) if report else None}
 
     def __exit__(self, exc_type, error, traceback):

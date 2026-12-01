@@ -15,6 +15,8 @@ $env:RSI_API_KEY = '<provider-api-key>'
 
 启动 Docker Desktop 并使用 Linux 容器。用 `docker info --format '{{.OSType}}'` 确认引擎返回 `linux`。`run`、`run-batch`、`meta` 和 `verify` 第一次运行会构建本地镜像。首次构建需要能下载 Python 基础镜像和 Git 软件包。构建完成后容器以断网模式运行，Agent 使用容器内本地 HTTP 代理，模型请求通过宿主进程转发。真实 API 密钥留在宿主。
 
+模型 API 响应中途断开、连接重置或超时后，宿主会按 1、2、4 秒的间隔重发同一个请求，最多额外尝试 3 次。重试事件写入 trace，Agent 轮次按逻辑请求计数。
+
 ## 工作区仓库与运行
 
 在项目根目录运行下面的命令。也可以在任意目录用 `rsi.py` 的绝对路径启动。
@@ -40,30 +42,60 @@ python rsi.py workspace edit target-v2 --description=
 python rsi.py workspace remove target-v2
 ```
 
-更名后，后续 `--workspace` 和批次清单里的 `workspace` 要使用新名称。删除会移除仓库中的注册和快照，保留导入源文件、运行副本及 trace。
+已有题目引用的 workspace 会列出引用者，并阻止更名或删除。可先用 `task edit` 重新绑定。历史运行副本和 trace 单独保留。
 
-## 并行跑一批任务
+## 题库与批次
 
-写一个 UTF-8 的 `tasks.json`。每一项的 `workspace` 填已注册的名称，`prompt` 填提示词。启动前会检查整份清单的注册名称。同一个名称可供多项任务使用，每项会拿到独立副本。`id` 可省略，默认按清单顺序生成。
-
-```json
-[
-  {"id":"issue-a","workspace":"target-repo","prompt":"修复 A 问题并运行相关测试。"},
-  {"id":"issue-b","workspace":"target-repo","prompt":"修复 B 问题并运行相关测试。"}
-]
-```
+题库位于 `task-repo/tasks.json`。每道题有唯一题名、题面、一个已注册的 workspace 和一个已注册的 verifier。多道题可以共用 workspace，并分别使用自己的评分规则。
 
 ```powershell
-$batch = python .\rsi.py run-batch --version initial --tasks .\tasks.json --jobs 2
+python rsi.py verifier add policy-score .\verifier.py
+python rsi.py task add issue-a --workspace target-repo --verifier policy-score --prompt "修复 A 并运行相关测试"
+python rsi.py task add issue-b --workspace target-repo --verifier policy-score --prompt-file .\issue-b.md
+python rsi.py task edit issue-a --prompt "修复 A，包括空输入"
+python rsi.py task list --json
+python rsi.py run --version initial --task issue-a
+```
+
+`task edit` 可用 `--workspace`、`--verifier` 换绑，用 `--name` 更名。题面可用 `--prompt` 直接传入，也可用 `--prompt-file` 读取 UTF-8 文件。
+
+```powershell
+$batch = python .\rsi.py run-batch --version initial --tasks issue-a issue-b --jobs 2
 python .\rsi.py verify --batch $batch
 python .\rsi.py meta --version initial --batch $batch --out round-1 "根据整批轨迹改进 Executor"
 ```
 
+也可以用 `--tasks-file .\tasks.json` 传入 UTF-8 题名数组，例如 `["issue-a", "issue-b"]`。批次按给定顺序解析整组题名，拒绝未知题名和重复项。每题使用独立的 workspace 副本。新批次会保存当时的题面、workspace 名、verifier 名称、修订号、启动命令和脚本快照；之后改题或更新 verifier 只影响新批次。
+
 `--jobs` 是并行上限，默认 2，`--turns` 是每项的模型调用上限。每项保留独立 trace。终端实时显示任务 ID、轮次、模型输出摘要和工具调用与返回预览，进度写到 stderr，stdout 返回一个 `batch.json` 路径。索引按清单顺序记录任务、注册名（`workspace_name`）、运行副本路径（`workspace`）、状态、用量和 trace 路径。给产物评分时使用运行副本路径。某项失败会记录详情并返回非零退出码，同批其他任务继续运行。任务正常结束仅表示 Executor 返回了结果，修复是否通过需由评测判断。
 
-批次启动后会在默认浏览器打开本机实时页面。导航栏为每项任务提供一个页面，页头显示 Docker 引擎、运行中的容器数和单容器资源上限，每题显示容器启动、运行、回收或失败状态。终端同时输出这些生命周期事件。批次结束后可打开 `batch.json` 同目录下的 `batch.html` 离线回看。只用命令行时传入 `--no-live`。
+批次启动后会在默认浏览器打开本机实时页面。导航栏为每项任务提供一个页面，侧栏显示选中任务的容器目录树。页头显示 Docker 引擎、运行中的容器数和单容器资源上限，每题显示容器启动、运行、回收或失败状态。终端同时输出这些生命周期事件。批次结束后可打开 `batch.json` 同目录下的 `batch.html` 离线查看运行记录和各任务最后的目录快照。只用命令行时传入 `--no-live`。
 
-`verify --batch` 默认使用本地 WorkBuddy Code shortlist 的原版脚本。也可以用 `--verifiers` 指定包含 `<注册名>/tests/verifier.py` 的目录。每题在独立评分容器的临时副本中执行，评分器只读挂载。报告保存在批次旁的 `scores.json`，逐题输出保留在 `verify_时间戳/`。当前接入的是 Python 脚本评分器。
+## 管理验证器
+
+```powershell
+python .\rsi.py verifier add policy-score .\verifier.py --description "检查规则合规性"
+python .\rsi.py verifier list
+python .\rsi.py task edit issue-a --verifier policy-score
+python .\rsi.py verifier update policy-score .\verifier.py
+python .\rsi.py verify --batch $batch
+```
+
+注册时会快照文件或目录。可以用 `verifier update` 替换源文件、改启动命令或只更新描述。工作区和验证器的 `list` 命令都显示引用它们的题名，并支持 `--json`。
+
+一个验证器接收完整运行目录的路径。RSI 把临时副本挂载到 `/workspace`，并把这个路径作为命令的最后一个参数。验证器包只读挂载到 `/verifier`。在当前目录写 `score.json`，也可以写到环境变量 `SCORE_PATH` 指定的位置。输出需要包含有限的数值 `score`。其他 JSON 字段均为可选，会作为逐题 `details` 进入批次报告。
+
+```json
+{"score": 0.84, "metrics": {"correctness": 0.9, "coverage": 0.78}, "description": "边界条件待补充"}
+```
+
+`.py`、`.sh` 文件以及包含 `verifier.py` 的目录可以直接注册。其他入口用 `--command` 指定，放在命令最后。命令须能在评分容器里运行。
+
+```powershell
+python .\rsi.py verifier add bundle-check .\verifier-folder --command sh /verifier/check.sh
+```
+
+新批次从同目录的 `verifiers/` 读取评分脚本，重评仍使用同一修订。逐题评分和日志位于批次下的 `verify_时间戳/`，汇总保存在批次旁的 `scores.json`。历史批次继续使用原来的验证器查找逻辑，`--verifiers` 可以为旧格式批次指定 WorkBuddy 脚本目录。
 
 ## Meta-Agent
 
@@ -139,7 +171,9 @@ def configure(context: RunContext) -> Extensions:
     return Extensions()
 ```
 
-Meta 会在正常结束时保存一份随候选版本演进的记忆。候选发布后可在该版本的 `meta-memory.json` 查阅。下一次选择该版本作为父代时，Meta 会自动加载这份记忆。每轮记忆也保存在对应 Meta trace 旁的 `.memory.json`，包括完成但没有源码改动的运行。
+Docker 下的 `rsi.py meta` 使用项目根目录的 `meta-notes.md`。它按实验完成顺序记录所有分支。`--version` 选择本轮父代，笔记则继承最近一次已保存的版本。优化阶段按需读 `inputs/meta-notes.md`。候选固定后，宿主在同一对话追加笔记维护请求，提供独立的 5 次模型调用预算和仅能写笔记的工具。
+
+笔记依次包含 `initial`、每次优化的「父代 -> 候选」和末尾的 `Summary`。程序会验证旧条目及运行标记仍然齐全，然后原子保存。维护失败时，用优化总结补记本轮。旧 `meta-memory.json` 和 `.memory.json` 会在首次创建笔记时迁入。
 
 扩展可以通过 `--state-dir` 使用自定义持久状态。这个路径会进入 `RunContext`，存储格式由扩展决定。候选评估读取的是本轮运行的扩展，候选中的新配置会在候选启动下一轮时加载。
 

@@ -1,8 +1,11 @@
-"""Show model and tool events with terminal colors and an optional HTML report."""
+"""Render terminal output and HTML run reports."""
 
 import json
 import sys
 from html import escape
+from itertools import zip_longest
+from shutil import get_terminal_size
+from unicodedata import category, east_asian_width
 
 try:
     from colorama import Back, Fore, Style, just_fix_windows_console
@@ -18,6 +21,8 @@ else:
         "call": Fore.BLACK + Back.LIGHTYELLOW_EX,
         "result": Fore.BLACK + Back.LIGHTGREEN_EX,
         "docker": Fore.LIGHTCYAN_EX + Style.BRIGHT,
+        "list_heading": Fore.LIGHTCYAN_EX + Style.BRIGHT,
+        "list_name": Style.BRIGHT,
     }
     RESET = Style.RESET_ALL
 
@@ -45,41 +50,139 @@ def docker_engine_text(info):
     return (f"Linux {info['version']} 就绪 · {info['image']}{image_size} · "
             f"单容器 {info['container_cpus']} vCPU / {info['container_memory_bytes'] / 1024**3:g} GiB")
 
+def _character_width(character):
+    if category(character) in {"Mn", "Me", "Cf"}:
+        return 0
+    return 2 if east_asian_width(character) in {"F", "W"} else 1
+
+
+def _cell_width(text):
+    return sum(_character_width(character) for character in text)
+
+
+def _wrap_cell(text, width):
+    while _cell_width(text) > width:
+        columns = 0
+        for end, character in enumerate(text):
+            columns += _character_width(character)
+            if columns > width:
+                break
+        boundary = text.rfind(" ", 0, end + 1)
+        if boundary < 1:
+            boundary = end
+        yield text[:boundary]
+        text = text[boundary:].lstrip()
+    yield text
+
+
+def print_registry(records, *, name_label, binding_label, binding_key):
+    """Show registry entries in columns or as compact records on a narrow terminal."""
+    heading = f"{name_label} ({len(records)})"
+    rows = []
+    for record in records:
+        binding = record.get(binding_key) or ["-"]
+        if isinstance(binding, str):
+            binding = [binding]
+        description = " ".join(record.get("description", "").split())
+        rows.append((record["name"], binding, description))
+
+    def accent(text, kind):
+        color = COLORS.get(kind) if sys.stdout.isatty() else None
+        return f"{color}{text}{RESET}" if color else text
+
+    width = get_terminal_size(fallback=(120, 24)).columns - 1
+    names = [heading, *(name for name, _, _ in rows)]
+    binding_names = [binding_label, *(name for _, bindings, _ in rows for name in bindings)]
+    name_width = max(map(_cell_width, names))
+    binding_width = max(map(_cell_width, binding_names))
+    description_width = width - name_width - binding_width - 4
+    if description_width >= 20:
+        def table_line(name, binding, description):
+            name_padding = " " * (name_width - _cell_width(name) + 2)
+            binding_padding = " " * (binding_width - _cell_width(binding) + 2)
+            return (name + name_padding + binding + binding_padding + description).rstrip()
+
+        print(accent(table_line(heading, binding_label, "Description"), "list_heading"))
+        print(table_line("-" * name_width, "-" * binding_width, "-" * min(24, description_width)))
+        for name, bindings, description in rows:
+            for cells in zip_longest([name], bindings, _wrap_cell(description or "-", description_width), fillvalue=""):
+                print(table_line(*cells))
+        return
+
+    print(accent(heading, "list_heading"))
+    label_width = max(len(binding_label), len("Description"))
+    indent = " " * (label_width + 4)
+    for name, bindings, description in rows:
+        print()
+        for line in _wrap_cell(name, max(2, width)):
+            print(accent(line, "list_name"))
+        for label, values in ((binding_label, bindings), ("Description", [description] if description else [])):
+            prefix = f"  {label:<{label_width}}  "
+            for value in values:
+                for line in _wrap_cell(value, max(2, width - len(indent))):
+                    print(prefix + line)
+                    prefix = indent
+
+
 HTML_STYLE = """
-:root { color-scheme: light; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
-body { margin: 0; background: #fff; color: #202522; }
-main { max-width: 840px; margin: 0 auto; padding: 36px 24px 56px; }
-h1 { margin: 0 0 24px; font-size: 25px; font-weight: 650; letter-spacing: -.02em; overflow-wrap: anywhere; }
+:root {
+    color-scheme: light;
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    --chalk: #ffffff;
+    --olive: #7d7027;
+    --coral: #ff575e;
+    --ink: #24231f;
+    --muted: #62605a;
+    --line: #e8e7e2;
+    --coral-ink: #963538;
+    --mono: Consolas, "Cascadia Mono", "Microsoft YaHei UI", monospace;
+    --gutter: clamp(16px, 4vw, 48px);
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--chalk); color: var(--ink); }
+main { max-width: 940px; margin: 0 auto; padding: 40px var(--gutter) 64px; }
+h1 {
+    margin: 0 0 20px;
+    font-size: clamp(1.45rem, 1.15rem + 1vw, 2.25rem);
+    font-weight: 750;
+    line-height: 1.22;
+    letter-spacing: -.025em;
+    overflow-wrap: anywhere;
+}
+main > h1 {
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--line);
+}
 .turn, .summary {
-    display: flex; align-items: center; gap: 14px;
-    margin: 24px 0 10px; color: #515c55; font-size: 13px; font-weight: 650;
+    display: flex; align-items: center; gap: 12px;
+    margin: 28px 0 14px; color: var(--olive); font-size: 13px; font-weight: 650;
+    font-variant-numeric: tabular-nums;
 }
-.turn::after, .summary::after { content: ""; flex: 1; height: 1px; background: #e5e9e6; }
-.event { padding: 12px 14px; margin: 8px 0; border-radius: 4px; }
-.event-label { margin: 0 0 5px; font-size: 13px; font-weight: 700; line-height: 1.45; }
-.detail { margin: 0 0 2px; font-family: Consolas, "Microsoft YaHei UI", monospace; }
-pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
-.user { background: #f3f6f4; color: #202522; font-size: 16px; }
-.user .event-label { color: #315943; }
-.model { background: #fff; color: #202522; font-size: 15px; }
-.model .event-label, .meta { color: #505a53; }
+.turn::after, .summary::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.event { margin: 16px 0; }
+.event-label { margin: 0 0 5px; color: var(--muted); font-size: 13px; font-weight: 650; line-height: 1.5; }
+.detail { margin: 0 0 2px; color: var(--muted); font-family: var(--mono); font-size: 13px; }
+pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.user, .model { font-size: 15px; }
+.user .event-label { color: var(--coral-ink); }
 .call, .result {
-    display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px;
-    margin-left: 14px; padding: 9px 12px; border-left: 2px solid;
-    background: #f7f8f7; color: #39443c;
-    font: 13px/1.5 Consolas, "Microsoft YaHei UI", monospace;
+    display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: baseline; gap: 12px;
+    margin-block: 0; padding: 6px 0 6px 12px; border-inline-start: 1px solid var(--line);
+    font: 13px/1.5 var(--mono);
 }
-.call { border-color: #bc9d74; }
-.result { border-color: #acc3b5; }
-.call .event-label, .result .event-label { margin: 0; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
-.call .event-label { color: #765521; }
-.result .event-label { color: #335d46; }
-.docker { border-left: 2px solid #a6bdb0; background: #f7f8f7; color: #43554a; font-size: 13px; }
-.meta { padding: 4px 0 8px; font-size: 14px; }
-@media (max-width: 520px) {
-    main { padding: 24px 14px 36px; }
-    .call, .result { grid-template-columns: minmax(0, 1fr); gap: 4px; margin-left: 8px; }
+.call .event-label, .result .event-label { margin: 0; font-family: system-ui, sans-serif; }
+.docker { color: var(--muted); font-size: 13px; }
+.docker .event-label { color: var(--olive); }
+.meta { font-size: 14px; }
+:focus-visible { outline: 2px solid var(--coral-ink); outline-offset: 2px; }
+@media (max-width: 560px) {
+    main { padding-block: 22px 40px; }
+    .call, .result { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
+@media (prefers-reduced-motion: no-preference) {
+    main > h1 { animation: heading-in .2s ease-out both; }
+}
+@keyframes heading-in { from { opacity: .8; transform: translateY(3px); } }
 """
 
 
@@ -92,14 +195,17 @@ def format_meta_input(text):
     labels = {
         "trace": "Executor 轨迹", "executor_batch": "Executor 批次索引",
         "parent_diff": "父代 diff", "parent_meta_trace": "父代 Meta 轨迹",
-        "scores": "外部评分结果", "parent_memory": "父代记忆",
+        "scores": "外部评分结果", "parent_memory": "父代记忆", "meta_notes": "跨轮笔记",
     }
-    if not isinstance(payload, dict) or payload.keys() - (labels.keys() | {"goal"}):
+    if not isinstance(payload, dict) or payload.keys() - (labels.keys() | {"goal", "run"}):
         return text
     goal = payload.get("goal")
     if not isinstance(goal, str):
         return text
     files = []
+    run = payload.get("run")
+    if isinstance(run, dict) and isinstance(run.get("parent"), str) and isinstance(run.get("candidate"), str):
+        files.append(f"版本  {run['parent']} → {run['candidate']}")
     for key, label in labels.items():
         if key not in payload:
             continue
@@ -165,6 +271,23 @@ class RunDisplay:
         if event.get("event") == "meta_memory_saved":
             self._show("summary", event["path"], label="已保存 Meta 记忆")
             return
+        if event.get("event") == "meta_notes_started":
+            self.turn = 0
+            self.replay_budget = event["turns"]
+            self._show("summary", f"本阶段最多 {self.replay_budget} 次模型调用", label="Meta 笔记维护")
+            return
+        if event.get("event") == "meta_notes_saved":
+            label = "已保存 Meta 笔记" if event["source"] == "model" else "已补记本轮 Meta 结果"
+            self._show("summary", event["path"], label=label)
+            return
+        if event.get("event") == "meta_notes_failed":
+            self._show("summary", event["error"], label="Meta 笔记保存失败")
+            return
+        if event.get("event") == "model_retry":
+            text = (f"第 {event['model_call']} 次模型请求 · {event['error_type']} · "
+                    f"{event['delay_seconds']} 秒后重试 {event['retry']} / {event['max_retries']}")
+            self._show("model", text, label="模型请求重试")
+            return
         if event.get("event") == "run_started":
             self.replay_budget = event.get("turns")
             self.meta = event.get("agent") == "meta"
@@ -184,7 +307,7 @@ class RunDisplay:
             calls = message.get("tool_calls") or []
             if message.get("content"):
                 self._show("model", message["content"], terminal=bool(calls) or self.replay)
-                if not calls:
+                if not calls and event.get("phase") != "notes":
                     self.final_text = message["content"]
             for call in calls:
                 function = call["function"]

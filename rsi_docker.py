@@ -6,22 +6,41 @@ import io
 import json
 import os
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 from collections import deque
+from http.client import IncompleteRead
 from pathlib import Path
 from queue import Empty, Full, Queue
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic
+from urllib.error import HTTPError, URLError
 from uuid import uuid4
+
+from rsi_agents.runtime import MODEL_REQUEST_TIMEOUT
 
 
 MAX_FRAME = 8 * 1024 * 1024
 CONTAINER_CPUS = 1
 CONTAINER_MEMORY = 1024 ** 3
 STOP = object()
+MODEL_RETRY_DELAYS = (1, 2, 4)
+MODEL_RELAY_TIMEOUT = MODEL_REQUEST_TIMEOUT * (1 + len(MODEL_RETRY_DELAYS)) + sum(MODEL_RETRY_DELAYS) + 5
+
+
+def transient_model_error(error):
+    if isinstance(error, HTTPError):
+        return None
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, (IncompleteRead, ConnectionError, TimeoutError, ssl.SSLEOFError)):
+        return reason
+    if isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN:
+        return reason
+    return None
 
 
 def checked_tree(root):
@@ -116,9 +135,31 @@ class DockerBackend:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def run_agent(self, job, mounts, record, progress, *, on_container=None, on_directories=None, on_memory=None):
+    def request_model(self, request, call, deadline, record):
         from rsi_agents.runtime import chat
 
+        max_retries = len(MODEL_RETRY_DELAYS)
+        for attempt in range(max_retries + 1):
+            remaining = deadline - monotonic()
+            if self.cancelled.is_set() or remaining <= 0:
+                raise RuntimeError("Docker worker cancelled or exceeded its time limit.")
+            try:
+                return chat(request["messages"], request.get("tools", []), timeout=min(MODEL_REQUEST_TIMEOUT, remaining))
+            except (OSError, IncompleteRead) as error:
+                reason = transient_model_error(error)
+                if reason is None:
+                    raise
+                if attempt == max_retries or monotonic() + MODEL_RETRY_DELAYS[attempt] >= deadline:
+                    count = attempt + 1
+                    raise RuntimeError(f"Model request failed after {count} attempt(s): {type(reason).__name__}: {reason}") from error
+                delay = MODEL_RETRY_DELAYS[attempt]
+                record({"event": "model_retry", "model_call": call, "retry": attempt + 1,
+                        "max_retries": max_retries, "delay_seconds": delay, "error_type": type(reason).__name__})
+                if self.cancelled.wait(delay):
+                    raise RuntimeError("Docker worker cancelled during model retry.") from error
+
+    def run_agent(self, job, mounts, record, progress, *, on_container=None, on_directories=None,
+                  on_notes_start=None, on_notes_result=None):
         name = "rsi-" + uuid4().hex
         args = self.run_args(name, mounts) + ["-i", self.image]
         deadline = monotonic() + max(180, job["turns"] * 150)
@@ -168,8 +209,11 @@ class DockerBackend:
             report("startup_failed")
             raise
         calls = 0
+        phase_calls = 0
+        phase_budget = job["turns"]
         summary = None
-        memory = None
+        notes = None
+        taking_notes = False
         running = False
         try:
             Thread(target=read_frames, args=(process.stdout,), daemon=True).start()
@@ -179,7 +223,7 @@ class DockerBackend:
                 process.stdin.write(json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n")
                 process.stdin.flush()
 
-            request = {**job, "model": os.environ.get("RSI_MODEL")}
+            request = {**job, "model": os.environ.get("RSI_MODEL"), "model_response_timeout": MODEL_RELAY_TIMEOUT}
             if on_directories is not None:
                 request["view_roots"] = [target for _, target, _ in mounts] + ["/opt/rsi", "/tmp"]
             send(request)
@@ -203,14 +247,33 @@ class DockerBackend:
                     if not isinstance(request, dict) or not isinstance(request.get("messages"), list) \
                             or not isinstance(request.get("tools", []), list):
                         raise ValueError("Worker sent an invalid model request.")
-                    if calls >= job["turns"]:
+                    if phase_calls >= phase_budget:
                         raise RuntimeError("Docker worker exceeded its model call budget.")
+                    phase_calls += 1
                     calls += 1
-                    message, usage = chat(request["messages"], request.get("tools", []))
-                    send({"message": message, "usage": usage})
+                    try:
+                        message, usage = self.request_model(request, calls, deadline, record)
+                        send({"message": message, "usage": usage})
+                    except (OSError, RuntimeError, ValueError) as error:
+                        if not taking_notes or self.cancelled.is_set():
+                            raise
+                        send({"error": str(error)})
+                elif kind == "notes_start" and not taking_notes and on_notes_start is not None:
+                    if not isinstance(frame.get("changed"), bool) or not isinstance(frame.get("summary"), str):
+                        raise ValueError("Worker sent an invalid notebook request.")
+                    phase_budget = job["notes_turns"]
+                    phase_calls = 0
+                    taking_notes = True
+                    try:
+                        response = on_notes_start(frame["changed"], frame["summary"])
+                    except (OSError, ValueError) as error:
+                        response = {"error": str(error)}
+                    deadline = monotonic() + max(180, phase_budget * 150)
+                    send(response)
                 elif kind == "event" and isinstance(frame.get("event"), dict):
                     event = frame["event"]
-                    if event.get("event") not in {"run_started", "run_finished", "docker_status", "meta_memory_saved"}:
+                    if event.get("event") not in {"run_started", "run_finished", "docker_status", "meta_memory_saved",
+                                                 "meta_notes_started", "meta_notes_saved", "meta_notes_failed", "model_retry"}:
                         record(event)
                 elif kind == "progress":
                     turn, budget, message = frame.get("turn"), frame.get("budget"), frame.get("message")
@@ -218,15 +281,15 @@ class DockerBackend:
                         progress(turn, budget, message)
                 elif kind == "result" and isinstance(frame.get("text"), str):
                     summary = frame["text"]
-                    memory = frame.get("memory")
+                    notes = frame.get("notes")
                 elif kind == "error" and isinstance(frame.get("text"), str):
                     raise RuntimeError(frame["text"])
                 else:
                     raise ValueError(f"Unknown sandbox message: {kind!r}")
             if process.wait(timeout=10) != 0 or summary is None:
                 raise RuntimeError(f"Docker worker did not finish successfully. {''.join(stderr).strip()[-1500:]}")
-            if on_memory is not None and memory is not None:
-                on_memory(memory)
+            if on_notes_result is not None:
+                on_notes_result(notes)
             return summary
         except subprocess.TimeoutExpired as error:
             raise RuntimeError("Docker worker did not exit after reporting its result.") from error
@@ -243,13 +306,16 @@ class DockerBackend:
                 stream.close()
             report("cleanup_failed" if not removed else "removed" if running else "startup_failed")
 
-    def grade(self, workspace, verifier_dir, logs, *, on_container=None):
+    def grade(self, workspace, verifier_dir, logs, *, command=None, on_container=None):
         name = "rsi-grade-" + uuid4().hex
         mounts = [(workspace, "/workspace", False), (verifier_dir, "/verifier", True), (logs, "/logs", False)]
         args = self.run_args(name, mounts) + [
-            "-e", "WORKSPACE=/workspace", "-e", "LOG_DIR=/logs",
-            "--entrypoint", "python", self.image, "-X", "utf8", "-B", "/verifier/verifier.py",
+            "-e", "WORKSPACE=/workspace", "-e", "LOG_DIR=/logs", "-e", "SCORE_PATH=/logs/score.json",
         ]
+        if command is None:
+            args += ["--entrypoint", "python", self.image, "-X", "utf8", "-B", "/verifier/verifier.py"]
+        else:
+            args += ["--workdir", "/logs", "--entrypoint", command[0], self.image, *command[1:], "/workspace"]
         def report(status):
             if on_container is not None:
                 on_container({"status": status, "container": name})

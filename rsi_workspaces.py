@@ -50,12 +50,16 @@ def _retry_windows(operation, target):
             sleep(0.05 * (attempt + 1))
 
 
-def _entry(project, name):
+def registry_entry(project, repository, name, kind):
     if (not isinstance(name, str) or not re.fullmatch(r"[\w][\w.-]*", name)
             or name.endswith(".") or re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]",
                                                     name.split(".")[0], re.I)):
-        raise ValueError("Use a workspace name made of letters, digits, ., _ or - (not a Windows device name).")
-    return project / "workspace-repo" / name.casefold()
+        raise ValueError(f"Use a {kind} name made of letters, digits, ., _ or - (not a Windows device name).")
+    return project / repository / name.casefold()
+
+
+def _entry(project, name):
+    return registry_entry(project, "workspace-repo", name, "workspace")
 
 
 def _copy_workspace(source, target, *, skip=(), checkout=False, dirs_exist_ok=False):
@@ -91,14 +95,16 @@ def register_workspace(project, name, source, description=""):
         raise ValueError(f"Workspace source must be a directory: {source}")
     repo = entry.parent.resolve()
     runs = (project / "workspace-runs").resolve()
-    if source.is_relative_to(repo) or source == runs:
-        raise ValueError("Register a source folder or an individual run, outside the workspace repository.")
+    verifiers = (project / "verifier-repo").resolve()
+    tasks = (project / "task-repo").resolve()
+    if any(source.is_relative_to(path) for path in (repo, verifiers, tasks)) or source == runs:
+        raise ValueError("Register a source folder or an individual run outside the registries.")
 
     repo.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=repo, prefix=".register-") as temporary:
         staging = Path(temporary) / "entry"
         staging.mkdir()
-        _copy_workspace(source, staging / "snapshot", skip=(repo, runs))
+        _copy_workspace(source, staging / "snapshot", skip=(repo, runs, verifiers, tasks))
         metadata = {"name": name, "description": description,
                     "registered_at": datetime.now().astimezone().isoformat()}
         _write_metadata(staging / "workspace.json", metadata)
@@ -132,19 +138,39 @@ def list_workspaces(project):
     repo = project / "workspace-repo"
     if not repo.exists():
         return []
+    from rsi_tasks import bound_tasks, list_tasks
+
     with _registry_lock(repo):
-        return [_read_workspace(entry, entry.name)[1] for entry in sorted(repo.iterdir())
-                if entry.is_dir() and not entry.name.startswith(".")]
+        workspaces = [_read_workspace(entry, entry.name)[1] for entry in sorted(repo.iterdir())
+                      if entry.is_dir() and not entry.name.startswith(".")]
+    tasks = list_tasks(project)
+    for workspace in workspaces:
+        workspace.pop("verifier", None)  # Retain old bindings on disk for historical batch scoring.
+        workspace["tasks"] = bound_tasks(tasks, "workspace", workspace["name"])
+    return workspaces
+
+
+@contextmanager
+def _workspace_change(project, name, check_bindings):
+    from rsi_tasks import bound_tasks, locked_tasks
+
+    with locked_tasks(project) as (_, records):
+        if check_bindings:
+            tasks = bound_tasks(records.values(), "workspace", name)
+            if tasks:
+                raise ValueError(f"Rebind these tasks before renaming or removing workspace {name}: {', '.join(tasks)}")
+        with _registry_lock(_entry(project, name).parent):
+            yield
 
 
 def edit_workspace(project, name, *, new_name=None, description=None):
     if new_name is None and description is None:
-        raise ValueError("Specify --name, --description, or both.")
+        raise ValueError("Specify --name or --description.")
     entry = _entry(project, name)
     target = _entry(project, new_name) if new_name is not None else entry
     if not entry.parent.is_dir():
         _read_workspace(entry, name)
-    with _registry_lock(entry.parent):
+    with _workspace_change(project, name, target != entry):
         _, metadata = _read_workspace(entry, name)
         renamed = target != entry
         if renamed and target.exists():
@@ -175,7 +201,7 @@ def remove_workspace(project, name):
         trash = Path(temporary).resolve(strict=True)
         if trash.parent != entry.parent.resolve():
             raise ValueError("Workspace removal must stay inside the workspace repository.")
-        with _registry_lock(entry.parent):
+        with _workspace_change(project, name, True):
             _, metadata = _read_workspace(entry, name)
             _retry_windows(entry.rename, trash / "snapshot-entry")
     return metadata["name"]

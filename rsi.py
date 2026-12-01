@@ -7,7 +7,8 @@ import sys
 from functools import partial
 from pathlib import Path
 
-from rsi_console import RunDisplay, docker_engine_text, docker_status_text, view_trace
+from rsi_console import RunDisplay, docker_engine_text, docker_status_text, print_registry, view_trace
+from rsi_tasks import list_tasks, resolve_tasks, save_task
 from rsi_workspaces import edit_workspace, list_workspaces, register_workspace, remove_workspace
 
 
@@ -98,14 +99,41 @@ def main():
     edit.add_argument("current_name", metavar="name")
     edit.add_argument("--name", dest="new_name", help="New name")
     edit.add_argument("--description", help="New description. Use an empty string to clear it.")
+    edit.add_argument("--verifier", help="Bind a registered verifier. Use an empty string to clear it.")
     remove = workspace_commands.add_parser("remove", help="Delete a registered workspace snapshot")
     remove.add_argument("name")
+    task = commands.add_parser("task", help="Manage registered task prompts and bindings")
+    task_commands = task.add_subparsers(dest="task_command", required=True)
+    task_add = task_commands.add_parser("add", help="Register a task")
+    task_edit = task_commands.add_parser("edit", help="Edit a registered task")
+    task_edit.add_argument("--name", dest="new_name", help="New task name")
+    for command in (task_add, task_edit):
+        command.add_argument("name")
+        command.add_argument("--workspace", required=command is task_add)
+        command.add_argument("--verifier", required=command is task_add)
+        prompt = command.add_mutually_exclusive_group(required=command is task_add)
+        prompt.add_argument("--prompt", help="Task instructions")
+        prompt.add_argument("--prompt-file", type=Path, help="Read instructions from a UTF-8 file")
+    task_list = task_commands.add_parser("list", help="List tasks, prompts and bindings")
+    task_list.add_argument("--json", action="store_true")
+    verifier = commands.add_parser("verifier", help="Manage versioned verifier bundles")
+    verifier_commands = verifier.add_subparsers(dest="verifier_command", required=True)
+    verifier_add = verifier_commands.add_parser("add", help="Register a verifier file or folder")
+    verifier_update = verifier_commands.add_parser("update", help="Update a verifier registration")
+    for subcommand in (verifier_add, verifier_update):
+        subcommand.add_argument("name")
+        subcommand.add_argument("source", type=Path, nargs=None if subcommand is verifier_add else "?")
+        subcommand.add_argument("--description", help="Description of the verifier")
+        subcommand.add_argument("--command", dest="verifier_program", nargs=argparse.REMAINDER,
+                                help="Program and arguments in the container. Place this option last.")
+    verifier_list = verifier_commands.add_parser("list", help="List registered verifiers and their bound tasks")
+    verifier_list.add_argument("--json", action="store_true", help="Emit metadata as JSON")
     run = commands.add_parser("run", help="Run the Executor from a selected version")
     batch = commands.add_parser("run-batch", help="Run several Executor tasks in parallel")
     meta = commands.add_parser("meta", help="Generate a new version from a selected parent")
     verify = commands.add_parser("verify", help="Score a completed batch in separate Docker containers")
     verify.add_argument("--batch", type=Path, required=True)
-    verify.add_argument("--verifiers", type=Path, help="Directory containing <workspace-name>/tests/verifier.py")
+    verify.add_argument("--verifiers", type=Path, help="Use legacy <workspace-name>/tests/verifier.py scripts from this directory")
     for command in (run, batch, meta):
         command.add_argument("--version", default=INITIAL)
         command.add_argument("--turns", type=int, default=16)
@@ -113,9 +141,13 @@ def main():
         command.add_argument("--state-dir", type=Path)
         command.add_argument("--html", type=Path, help="Save the display as an HTML report")
         command.add_argument("--no-live", action="store_true", help="Run without opening the live dashboard")
-    run.add_argument("--workspace", required=True, help="Registered workspace name")
-    run.add_argument("task")
-    batch.add_argument("--tasks", type=Path, required=True, help="JSON array of registered workspace names and prompts")
+    run_input = run.add_mutually_exclusive_group(required=True)
+    run_input.add_argument("--workspace", help="Registered workspace for an ad hoc prompt")
+    run_input.add_argument("--task", dest="registered_task", help="Run a registered task")
+    run.add_argument("task", nargs="?", help="Prompt for --workspace")
+    selection = batch.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--tasks", nargs="+", metavar="NAME", help="Registered task names in run order")
+    selection.add_argument("--tasks-file", type=Path, help="UTF-8 JSON array of registered task names")
     batch.add_argument("--jobs", type=int, default=2, help="Maximum parallel tasks (default: 2)")
     batch.add_argument("--no-live", action="store_true", help="Run without the live batch dashboard")
     meta.add_argument("--out", required=True, help="New candidate version name")
@@ -129,6 +161,31 @@ def main():
     try:
         if args.command == "tree":
             print_tree()
+            return
+        if args.command == "run":
+            if args.registered_task:
+                if args.task is not None:
+                    parser.error("--task takes its prompt from the registered task.")
+                selected, = resolve_tasks(PROJECT, [args.registered_task])
+                args.workspace, args.task = selected["workspace"], selected["prompt"]
+            elif not args.task:
+                parser.error("--workspace requires a prompt.")
+        if args.command == "task":
+            if args.task_command == "list":
+                records = list_tasks(PROJECT)
+                if args.json:
+                    print(json.dumps(records, ensure_ascii=False, indent=2))
+                elif not records:
+                    print("No registered tasks.")
+                else:
+                    for item in records:
+                        print(f"{item['name']}  workspace={item['workspace']}  verifier={item['verifier']}")
+                        print(f"  {item['prompt'].strip()}")
+            else:
+                prompt = args.prompt_file.read_text(encoding="utf-8-sig") if args.prompt_file else args.prompt
+                record = save_task(PROJECT, args.name, prompt=prompt, workspace=args.workspace, verifier=args.verifier,
+                                   edit=args.task_command == "edit", new_name=getattr(args, "new_name", None))
+                print(record["name"])
             return
         if args.command == "workspace":
             if args.workspace_command == "add":
@@ -146,9 +203,23 @@ def main():
                 elif not records:
                     print("No registered workspaces.")
                 else:
-                    for item in records:
-                        description = " ".join(item["description"].split())
-                        print(item["name"] + (f"\t{description}" if description else ""))
+                    print_registry(records, name_label="Workspace", binding_label="Tasks", binding_key="tasks")
+            return
+        if args.command == "verifier":
+            from rsi_verifiers import list_verifiers, save_verifier
+
+            if args.verifier_command == "list":
+                records = list_verifiers(PROJECT)
+                if args.json:
+                    print(json.dumps(records, ensure_ascii=False, indent=2))
+                elif not records:
+                    print("No registered verifiers.")
+                else:
+                    print_registry(records, name_label="Verifier", binding_label="Tasks", binding_key="tasks")
+            else:
+                metadata = save_verifier(PROJECT, args.name, args.source, description=args.description,
+                                         command=args.verifier_program, update=args.verifier_command == "update")
+                print(f"{metadata['name']}  {metadata['revision']}")
             return
         if args.command == "run-batch":
             from rsi_agents.batch import run_batch
@@ -161,13 +232,14 @@ def main():
             options = {"execute": partial(execute, backend, path, args.version), "project": PROJECT,
                        "version": args.version, "cancel": backend.cancelled.set, "docker_info": backend.info}
             if args.no_live:
-                index, completed = run_batch(args.tasks, args.jobs, args.turns, **options)
+                index, completed = run_batch(args.tasks_file or args.tasks, args.jobs, args.turns, **options)
             else:
                 from rsi_batch_view import BatchView
 
                 with BatchView() as dashboard:
-                    index, completed = run_batch(args.tasks, args.jobs, args.turns,
-                                                 on_update=dashboard.update, **options)
+                    index, completed = run_batch(args.tasks_file or args.tasks, args.jobs, args.turns,
+                                                 on_update=dashboard.update,
+                                                 on_directories=dashboard.set_task_directories, **options)
             print(index)
             if not completed:
                 parser.exit(1, "RSI: some batch tasks failed. See batch.json.\n")
